@@ -1,4 +1,4 @@
-"""Hourly fetcher for the public hpns-monitor.github.io dashboard.
+"""Twice-daily fetcher for the public hpns-monitor.github.io dashboard.
 
 Walks gmcmap.com history pages for each configured counter, parses the HTML
 table column-by-header, de-duplicates against the existing JSON file, and writes
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -27,9 +28,10 @@ BASE_URL = "https://gmcmap.com/historyData.asp"
 # gmcmap blocks bot-like User-Agents; a normal Firefox UA works.
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 PAGE_HARD_CAP = 5000
-RETRY_DELAYS = (2, 8, 30)
+RETRY_DELAYS = (2, 8, 30, 120)
 INTER_PAGE_SLEEP = 0.5
-REQUEST_TIMEOUT = 30
+REQUEST_TIMEOUT = (10, 30)  # connect, read (seconds)
+MAX_CACHE_AGE = timedelta(hours=24)  # two scheduled fetch intervals
 HEADER_TZ_RE = re.compile(r"GMT\s*([+-])\s*(\d{1,2})(?::(\d{2}))?", re.IGNORECASE)
 
 # Fixed output schema — ``rows`` are arrays in this order. ``pci`` is NULL on
@@ -91,22 +93,24 @@ def _parse_tz_offset(header_text: str) -> timezone:
 
 def fetch_page(session: requests.Session, param_id: str, curpage: int) -> str:
     params = {"Param_ID": param_id, "curpage": curpage}
-    last_exc: Exception | None = None
-    for attempt, delay in enumerate((0, *RETRY_DELAYS)):
-        if delay:
-            time.sleep(delay)
+    for attempt, delay in enumerate((*RETRY_DELAYS, None), start=1):
         try:
             resp = session.get(BASE_URL, params=params, timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
             return resp.text
+        except (requests.exceptions.SSLError, requests.exceptions.InvalidURL):
+            raise
         except requests.RequestException as e:
-            last_exc = e
+            status = e.response.status_code if e.response is not None else None
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
+                raise
+            if delay is None:
+                raise
             log.warning(
-                "fetch failed (param_id=%s page=%d attempt=%d): %s",
-                param_id, curpage, attempt + 1, e,
+                "fetch failed (param_id=%s page=%d attempt=%d), retrying in %ds: %s",
+                param_id, curpage, attempt, delay, e,
             )
-    assert last_exc is not None
-    raise last_exc
+            time.sleep(delay)
 
 
 def parse_page(html: str) -> tuple[list[list], float | None, float | None]:
@@ -178,6 +182,13 @@ def load_existing(path: Path) -> dict:
         return json.load(f)
 
 
+def has_recent_readings(rows: list[list]) -> bool:
+    if not rows:
+        return False
+    latest = datetime.strptime(rows[-1][0], "%Y-%m-%dT%H:%M:%S%z")
+    return timedelta(0) <= datetime.now(timezone.utc) - latest < MAX_CACHE_AGE
+
+
 def collect(session: requests.Session, counter: dict) -> dict:
     path = DATA_DIR / f"{counter['param_id']}.json"
     state = load_existing(path)
@@ -190,7 +201,22 @@ def collect(session: requests.Session, counter: dict) -> dict:
     new_rows: list[list] = []
 
     for curpage in range(1, PAGE_HARD_CAP + 1):
-        html = fetch_page(session, counter["param_id"], curpage)
+        try:
+            html = fetch_page(session, counter["param_id"], curpage)
+        except requests.Timeout:
+            if not has_recent_readings(state["rows"]):
+                raise
+            # Saving a partial walk could make the next run stop before the gap.
+            message = (
+                f"[{counter['name']}] GMCMap timed out on page {curpage} after "
+                f"{len(RETRY_DELAYS) + 1} attempts. Keeping saved readings through "
+                f"{state['rows'][-1][0]}. The next run will retry."
+            )
+            if os.getenv("GITHUB_ACTIONS") == "true":
+                print(f"::warning::{message}")
+            else:
+                log.warning(message)
+            return state
         rows, lat, lon = parse_page(html)
         pages_walked += 1
         if state["lat"] is None and lat is not None:
@@ -233,16 +259,21 @@ def main() -> int:
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
 
-    any_failed = False
+    failures = 0
     for counter in COUNTERS:
         try:
             collect(session, counter)
+        except requests.Timeout:
+            failures += 1
+            log.error(
+                "[%s] GMCMap timed out and no recent saved readings are available",
+                counter["name"],
+            )
         except Exception as e:
-            any_failed = True
+            failures += 1
             log.exception("[%s] collection failed: %s", counter["name"], e)
-    # Non-zero only if every counter failed; transient gmcmap blips shouldn't
-    # mark the Action red if at least one counter updated.
-    return 1 if any_failed and len(COUNTERS) == 1 else 0
+    # Fail the job only if every counter failed.
+    return 1 if failures and failures == len(COUNTERS) else 0
 
 
 if __name__ == "__main__":
